@@ -42,9 +42,9 @@ export const words = (s) => (s || "").toLowerCase().normalize("NFD").replace(/[\
 export const squash = (s) => words(s).replace(/ /g, "");
 export const matches = (title, query) => (" " + words(title)).includes(" " + words(query)) || squash(title).includes(squash(query));
 
-/** {file name: csv text} -> {entries, episodes, seasons} */
-export function buildLibrary(texts) {
-  const table = (n) => parseCsv(texts[n] || "");
+/** Tables (see readTables) -> {entries, episodes, seasons} */
+export function buildLibrary(tables) {
+  const table = (n) => tables[n];
   const entries = [];
   for (const media of Object.keys(MEDIA)) {
     for (const [name, waiting] of [[media, false], ["to_watch_" + media, true]]) {
@@ -61,6 +61,99 @@ export function buildLibrary(texts) {
     }
   }
   return { entries, episodes: table("episodes"), seasons: table("seasons") };
+}
+
+// ---------- writing: same columns, cleaning, order and rules as watchlist_core.py
+const COLUMNS = {
+  films: "Title;Watch Date;Rating;tmdb_id", series: "Title;Season;Episode;Watch Date;Rating;Status;tmdb_id;Comment",
+  anime: "Title;Season;Episode;Watch Date;Rating;Status;tmdb_id;Comment", scans: "Title;Chapter;Watch Date;Rating;Status",
+  to_watch_films: "Title;Date Added;tmdb_id", to_watch_series: "Title;Season;Date Added;tmdb_id", to_watch_anime: "Title;Season;Date Added", to_watch_scans: "Title;Date Added",
+  episodes: "Media;Title;tmdb_id;Season;Episode;Watch Date;Rating;Comment", seasons: "Media;Title;tmdb_id;Season;Episodes;Rating;Comment",
+};
+for (const n in COLUMNS) COLUMNS[n] = COLUMNS[n].split(";");
+const NUMERIC = new Set(["Season", "Episode", "Episodes", "Chapter", "Rating", "tmdb_id"]);
+export function clean(col, v) {
+  const s = v == null ? "" : String(v).trim();
+  if (/^(nan|none|<na>)$/i.test(s)) return "";
+  const n = NUMERIC.has(col) ? num(s) : null;
+  return n == null ? s : String(n);
+}
+const row = (table, v) => Object.fromEntries(COLUMNS[table].map((c) => [c, clean(c, v[c])]));
+export const readTables = (texts) => Object.fromEntries(FILES.map((n) => [n, parseCsv(texts[n] || "").map((r) => row(n, r))]));
+const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+export function writeCsv(table, rows, eol = "\n") {
+  const log = table === "episodes" || table === "seasons";
+  const sorted = [...rows].sort(log ? (a, b) => order(a.Media, b.Media) || order(a.Title, b.Title) || (num(a.Season) || 0) - (num(b.Season) || 0) || (num(a.Episode) || 0) - (num(b.Episode) || 0)
+    : (a, b) => !a.Title - !b.Title || order(a.Title, b.Title));
+  const cell = (s) => (/[;"\r\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s);
+  return [COLUMNS[table], ...sorted.map((r) => COLUMNS[table].map((c) => cell(clean(c, r[c]))))].map((r) => r.join(";") + eol).join("");
+}
+export const today = (d = new Date()) => [d.getFullYear(), String(d.getMonth() + 1).padStart(2, "0"), String(d.getDate()).padStart(2, "0")].join("-");
+/** "3/5/2026", "05/2026", "2019" or "" -> stored form; null when impossible. */
+export function parseDate(text) {
+  const t = text.trim(); if (!t) return "";
+  const p = t.includes("-") ? t.split("-") : t.split("/").reverse();
+  if (p.length > 3 || !p.every((x) => /^\d+$/.test(x)) || p[0].length !== 4) return null;
+  const [y, m, d] = [+p[0], +(p[1] ?? 1), +(p[2] ?? 1)], real = new Date(Date.UTC(y, m - 1, d));
+  if (y < 1 || real.getUTCMonth() !== m - 1 || real.getUTCDate() !== d) return null;
+  return [p[0], ...p.slice(1).map((x) => x.padStart(2, "0"))].join("-");
+}
+
+const tableOf = (ref) => (ref.list === "voir" ? "to_watch_" : "") + ref.media;
+const findRow = (rows, { title, tmdb }) => rows.find((r) => r.Title === title && (!tmdb || !r.tmdb_id || r.tmdb_id === tmdb)) || (tmdb ? rows.find((r) => r.tmdb_id === tmdb) : null) || null;
+const sameShow = (r, media, show) => r.Media === media && (show.tmdb_id && r.tmdb_id ? r.tmdb_id === show.tmdb_id : r.Title === show.Title);
+export const refOf = (e) => ({ media: e.media, list: e.list, title: e.title, tmdb: e.tmdb });
+
+/**
+ * Applies one change to the tables. A change says what I did ("+1", "note 8"),
+ * not what the file must contain, so it can be replayed on a newer version.
+ * Returns false when its title no longer exists. `touched` collects table names.
+ */
+export function applyOp(T, op, touched = new Set()) {
+  const { ref } = op, name = tableOf(ref), rows = T[name], r = findRow(rows, ref), shows = ref.media === "series" || ref.media === "anime";
+  const entry = (table, s, e, create = true) => {
+    let x = T[table].find((q) => num(q.Season) === s && (e == null || num(q.Episode) === e) && sameShow(q, ref.media, r));
+    if (!x && create) T[table].push((x = row(table, { Media: ref.media, Title: r.Title, tmdb_id: r.tmdb_id, Season: s, Episode: e })));
+    if (x && !x.tmdb_id && r.tmdb_id) x.tmdb_id = r.tmdb_id;
+    if (x) touched.add(table);
+    return x;
+  };
+  const set = (x, table, fields) => { for (const [c, v] of Object.entries(fields)) if (COLUMNS[table].includes(c)) x[c] = clean(c, v); };
+  const seen = (s, e) => { const x = entry("episodes", s, e); x["Watch Date"] ||= op.day; };
+  const status = { vus: "watched", cours: "in_progress" };
+  if (op.t === "add") {
+    if (r && ref.list === "voir") return true;
+    const f = { ...(ref.list === "voir" ? { "Date Added": op.day } : { "Watch Date": op.day, Status: status[ref.list] }), ...op.fields };
+    if (r) set(r, name, f); else rows.push(row(name, { Title: ref.title, tmdb_id: ref.tmdb, ...f }));
+    touched.add(name); return true;
+  }
+  if (!r) return false;
+  const col = ref.media === "scans" ? "Chapter" : "Episode", season = num(r.Season) ?? 1;
+  touched.add(name);
+  if (op.t === "plus") { r[col] = clean(col, (num(r[col]) || 0) + 1); r["Watch Date"] = op.day; if (shows) seen(season, num(r[col])); }
+  else if (op.t === "minus") {
+    const n = num(r[col]) || 0; if (n <= 0) return true;
+    if (shows) { const x = entry("episodes", season, n, false); if (x && !x.Rating && !x.Comment) T.episodes.splice(T.episodes.indexOf(x), 1); }
+    r[col] = clean(col, Math.max(0, n - 1));
+  } else if (op.t === "next") { r.Season = clean("Season", season + 1); r.Episode = "1"; r["Watch Date"] = op.day; seen(season + 1, 1); }
+  else if (op.t === "ep") set(entry("episodes", op.s, op.e), "episodes", op.fields);
+  else if (op.t === "season") set(entry("seasons", op.s), "seasons", op.fields);
+  else if (op.t === "edit") {
+    const old = r.Title; set(r, name, op.fields);
+    if (shows && r.Title !== old) for (const t of ["episodes", "seasons"]) for (const x of T[t]) if (x.Media === ref.media && x.Title === old) { x.Title = r.Title; touched.add(t); }
+  } else if (op.t === "del") rows.splice(rows.indexOf(r), 1);
+  else if (op.t === "move") {
+    const to = tableOf({ media: ref.media, list: op.to });
+    if (to === name) { r.Status = status[op.to]; return true; }
+    touched.add(to);
+    const have = ref.list === "voir" && shows ? findRow(T[to], { title: r.Title, tmdb: r.tmdb_id }) : null;
+    if (have) {   // "Severance S2" from A voir while S1 is in Vus: same row
+      const s = num(r.Season); if (s != null && s !== num(have.Season)) { have.Season = clean("Season", s); have.Episode = "0"; }
+      have.Status = status[op.to]; have.tmdb_id ||= r.tmdb_id || "";
+    } else T[to].push(row(to, { Title: r.Title, tmdb_id: r.tmdb_id, Season: r.Season, "Date Added": op.day, "Watch Date": op.day, Status: status[op.to] }));
+    rows.splice(rows.indexOf(r), 1);
+  }
+  return true;
 }
 
 export function position(e) {

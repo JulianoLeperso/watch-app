@@ -1,9 +1,9 @@
-// The only file that talks to the network: GitHub (my lists, read only) and TMDB.
-import { FILES, squash } from "./core.js";
+// The only file that talks to the network: GitHub (my lists) and TMDB.
+import { FILES, squash, readTables, writeCsv, applyOp } from "./core.js";
 
 const GH = "https://api.github.com/repos/", TM = "https://api.themoviedb.org/3";
 const read = (k, d) => { try { return JSON.parse(localStorage.getItem("wl." + k)) ?? d; } catch { return d; } };
-const write = (k, v) => { try { localStorage.setItem("wl." + k, JSON.stringify(v)); } catch { /* full or blocked: the app still works */ } };
+const write = (k, v) => { try { localStorage.setItem("wl." + k, JSON.stringify(v)); return true; } catch { return false; } };
 export const store = { read, write };
 
 export const keys = () => read("keys", null);
@@ -12,14 +12,16 @@ export function forget() { for (const k of Object.keys(localStorage)) if (k.star
 export class NetError extends Error { constructor(kind, message) { super(message); this.kind = kind; } }
 
 // ---------- GitHub
-async function github(path, { repo, github: token }, raw) {
+async function github(path, { repo, github: token }, { raw, method = "GET", body } = {}) {
   let r;
   try {
-    r = await fetch(GH + repo + path, { cache: "no-store", credentials: "omit", headers: { Authorization: "Bearer " + token, Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json" } });
+    r = await fetch(GH + repo + path, { method, body: body && JSON.stringify(body), cache: "no-store", credentials: "omit", headers: { Authorization: "Bearer " + token, Accept: raw ? "application/vnd.github.raw+json" : "application/vnd.github+json", ...(body ? { "Content-Type": "application/json" } : {}) } });
   } catch { throw new NetError("offline", "Pas de connexion."); }
   if (r.status === 401) throw new NetError("auth", "Clé GitHub refusée : elle est fausse ou a expiré.");
+  if ((r.status === 403 || r.status === 404) && body) throw new NetError("readonly", "Ta clé GitHub est en lecture seule : passe « Contents » en « Read and write » sur GitHub. Tes modifications sont gardées ici.");
   if (r.status === 403 || r.status === 429) throw new NetError("limit", "GitHub refuse pour l’instant. Réessaie dans quelques minutes, ou vérifie les droits de la clé.");
   if (r.status === 404) throw new NetError("auth", "Dépôt introuvable avec cette clé. Vérifie son nom et le dépôt choisi pour la clé.");
+  if ((r.status === 409 || r.status === 422) && method === "PATCH") throw new NetError("moved", "La liste a changé entre-temps.");
   if (!r.ok) throw new NetError("server", "GitHub ne répond pas correctement (" + r.status + ").");
   return raw ? r.text() : r.json();
 }
@@ -33,21 +35,55 @@ export async function checkKeys(k) {
   if (k.tmdb) await tmdb("/configuration", {}, k.tmdb);
 }
 
-/** Downloads only the CSV files that changed. Returns true if something did. */
-export async function sync(k = keys()) {
-  const old = read("files", {}), now = {};
-  const list = await github("/contents/", k);
-  let changed = false;
+// Changes made here and not on GitHub yet. They survive closing the app.
+export const ops = { all: () => read("ops", []), set: (list) => write("ops", list) };
+
+async function pull(k) {
+  const head = await github("/commits/HEAD", k), old = read("files", {}), now = {};
+  const list = (await github("/git/trees/" + head.commit.tree.sha, k)).tree;
   await Promise.all(FILES.map(async (n) => {
-    const f = list.find((x) => x.name === n + ".csv");
-    if (!f) { changed ||= !!old[n]; return; }
-    if (old[n]?.sha === f.sha) { now[n] = old[n]; return; }
-    now[n] = { sha: f.sha, text: await github("/contents/" + n + ".csv", k, true) };
-    changed = true;
+    const f = list.find((x) => x.path === n + ".csv"); if (!f) return;
+    now[n] = old[n]?.sha === f.sha ? old[n] : { sha: f.sha, text: await github("/git/blobs/" + f.sha, k, { raw: true }) };
   }));
+  const changed = FILES.some((n) => old[n]?.sha !== now[n]?.sha);
   write("files", now); write("synced", Date.now());
-  return changed;
+  return { head: head.sha, tree: head.commit.tree.sha, files: now, changed };
 }
+
+/**
+ * Downloads what changed, then sends my changes as ONE commit on top of it.
+ * If someone else pushed meanwhile, GitHub refuses (never forced) and the
+ * changes are replayed on the new version. Returns {changed, lost}.
+ */
+export async function sync(k = keys(), send = true) {
+  let changed = false; const lost = [];
+  for (let attempt = 0; ; attempt++) {
+    const base = await pull(k); changed ||= base.changed;
+    const sent = read("sent", null);                       // a send whose answer never came back
+    if (sent) {
+      const c = sent.commit === base.head ? { status: "identical" } : await github(`/compare/${sent.commit}...${base.head}`, k).catch((e) => { if (e.kind === "auth") return {}; throw e; });
+      if (c.status === "identical" || c.status === "ahead") ops.set(ops.all().filter((o) => !sent.ids.includes(o.id)));
+      write("sent", null);
+    }
+    const mine = ops.all(); if (!send || !mine.length) return { changed, lost };
+    const T = readTables(Object.fromEntries(Object.entries(base.files).map(([n, f]) => [n, f.text]))), touched = new Set();
+    lost.length = 0; for (const o of mine) if (!applyOp(T, o, touched)) lost.push(o.ref.title);
+    const out = [...touched].map((n) => ({ n, text: writeCsv(n, T[n], base.files[n]?.text.includes("\r\n") ? "\r\n" : "\n") })).filter((f) => f.text !== base.files[n(f)]?.text);
+    const ids = mine.map((o) => o.id), done = () => ops.set(ops.all().filter((o) => !ids.includes(o.id)));
+    if (!out.length) { done(); return { changed, lost }; }
+    const tree = await github("/git/trees", k, { method: "POST", body: { base_tree: base.tree, tree: out.map((f) => ({ path: f.n + ".csv", mode: "100644", type: "blob", content: f.text })) } });
+    const commit = await github("/git/commits", k, { method: "POST", body: { message: "App : " + [...new Set(mine.map((o) => o.ref.title))].slice(0, 5).join(", "), tree: tree.sha, parents: [base.head] } });
+    let branch = read("branch", null); if (!branch) write("branch", (branch = (await github("", k)).default_branch));
+    write("sent", { commit: commit.sha, ids });
+    try { await github("/git/refs/heads/" + branch, k, { method: "PATCH", body: { sha: commit.sha, force: false } }); }
+    catch (e) { if (e.kind !== "offline") write("sent", null); if (e.kind === "moved" && attempt < 3) continue; throw e; }
+    const files = { ...base.files };
+    for (const f of out) files[f.n] = { sha: tree.tree.find((x) => x.path === f.n + ".csv")?.sha, text: f.text };
+    write("files", files); done(); write("sent", null);
+    return { changed: true, lost };
+  }
+}
+const n = (f) => f.n;
 export const savedTexts = () => Object.fromEntries(Object.entries(read("files", {})).map(([n, f]) => [n, f.text]));
 
 // ---------- TMDB
@@ -100,7 +136,7 @@ export function details(key) {
   if (!full.has(key)) {
     const film = key[0] === "m";
     const job = tmdb((film ? "/movie/" : "/tv/") + key.slice(1), { append_to_response: film ? "credits" : "aggregate_credits" }).then((d) => { remember(key, d); return normal(d, film, key); });
-    job.catch(() => full.delete(key)); full.set(key, job);
+    job.then((v) => (job.value = v), () => full.delete(key)); full.set(key, job);
   }
   return full.get(key);
 }
@@ -127,7 +163,7 @@ const card = (r) => {
   return { key, title: film ? r.title : r.name, media: kindOf(r, film), poster: r.poster_path, year: (r.release_date || r.first_air_date || "").slice(0, 4), votes: r.vote_count || 0 };
 };
 const memo = new Map();
-const once = (id, job) => { if (!memo.has(id)) { const p = job(); p.catch(() => memo.delete(id)); memo.set(id, p); } return memo.get(id); };
+const once = (id, job) => { if (!memo.has(id)) { const p = job(); p.then((v) => (p.value = v), () => memo.delete(id)); memo.set(id, p); } return memo.get(id); };
 export const trending = () => once("trend", async () => (await tmdb("/trending/all/week")).results.filter((r) => r.media_type !== "person" && r.poster_path).map(card));
 export const search = (q) => once("q" + q, async () => {
   const all = (await tmdb("/search/multi", { query: q })).results || [];
