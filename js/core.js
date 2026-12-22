@@ -2,7 +2,7 @@
 // The grid follows build_model() of the terminal app (episode_grid.py).
 
 export const FILES = ["films", "series", "anime", "scans", "to_watch_films", "to_watch_series",
-  "to_watch_anime", "to_watch_scans", "episodes", "seasons"];
+  "to_watch_anime", "to_watch_scans", "episodes", "seasons", "posters"];
 export const MEDIA = { films: "Films", series: "Séries", anime: "Animés", scans: "Scans" };
 export const ONE = { films: "Film", series: "Série", anime: "Animé", scans: "Scan" };
 export const LISTS = { cours: "En cours", vus: "Vus", voir: "À voir" };
@@ -60,7 +60,7 @@ export function buildLibrary(tables) {
       }
     }
   }
-  return { entries, episodes: table("episodes"), seasons: table("seasons") };
+  return { entries, episodes: table("episodes"), seasons: table("seasons"), posters: new Map(table("posters").map((r) => [r.Media + "|" + r.Title, r.Poster])) };
 }
 
 // ---------- writing: same columns, cleaning, order and rules as watchlist_core.py
@@ -68,7 +68,7 @@ const COLUMNS = {
   films: "Title;Watch Date;Rating;tmdb_id", series: "Title;Season;Episode;Watch Date;Rating;Status;tmdb_id;Comment",
   anime: "Title;Season;Episode;Watch Date;Rating;Status;tmdb_id;Comment", scans: "Title;Chapter;Watch Date;Rating;Status",
   to_watch_films: "Title;Date Added;tmdb_id", to_watch_series: "Title;Season;Date Added;tmdb_id", to_watch_anime: "Title;Season;Date Added", to_watch_scans: "Title;Date Added",
-  episodes: "Media;Title;tmdb_id;Season;Episode;Watch Date;Rating;Comment", seasons: "Media;Title;tmdb_id;Season;Episodes;Rating;Comment",
+  episodes: "Media;Title;tmdb_id;Season;Episode;Watch Date;Rating;Comment", seasons: "Media;Title;tmdb_id;Season;Episodes;Rating;Comment", posters: "Media;Title;Poster",
 };
 for (const n in COLUMNS) COLUMNS[n] = COLUMNS[n].split(";");
 const NUMERIC = new Set(["Season", "Episode", "Episodes", "Chapter", "Rating", "tmdb_id"]);
@@ -82,7 +82,7 @@ const row = (table, v) => Object.fromEntries(COLUMNS[table].map((c) => [c, clean
 export const readTables = (texts) => Object.fromEntries(FILES.map((n) => [n, parseCsv(texts[n] || "").map((r) => row(n, r))]));
 const order = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 export function writeCsv(table, rows, eol = "\n") {
-  const log = table === "episodes" || table === "seasons";
+  const log = COLUMNS[table][0] === "Media";
   const sorted = [...rows].sort(log ? (a, b) => order(a.Media, b.Media) || order(a.Title, b.Title) || (num(a.Season) || 0) - (num(b.Season) || 0) || (num(a.Episode) || 0) - (num(b.Episode) || 0)
     : (a, b) => !a.Title - !b.Title || order(a.Title, b.Title));
   const cell = (s) => (/[;"\r\n]/.test(s) ? '"' + s.replaceAll('"', '""') + '"' : s);
@@ -141,6 +141,11 @@ export function applyOp(T, op, touched = new Set()) {
   else if (op.t === "edit") {
     const old = r.Title; set(r, name, op.fields);
     if (shows && r.Title !== old) for (const t of ["episodes", "seasons"]) for (const x of T[t]) if (x.Media === ref.media && x.Title === old) { x.Title = r.Title; touched.add(t); }
+    const pic = (t) => T.posters.find((x) => x.Media === ref.media && x.Title === t), p = pic(old);
+    if (p && r.Title !== old && !pic(r.Title)) {   // the poster follows; the old line stays if another row needs it
+      if ([ref.media, "to_watch_" + ref.media].some((t) => T[t].some((x) => x.Title === old))) T.posters.push({ ...p, Title: r.Title }); else p.Title = r.Title;
+      touched.add("posters");
+    }
   } else if (op.t === "del") rows.splice(rows.indexOf(r), 1);
   else if (op.t === "move") {
     const to = tableOf({ media: ref.media, list: op.to });

@@ -8,7 +8,8 @@ App web sans serveur, sans compte et sans bibliothèque externe. Ce dépôt publ
 |---|---|
 | Listes | dépôt GitHub privé, lu directement par l'appareil |
 | Clés GitHub et TMDB | uniquement sur l'appareil où elles ont été saisies |
-| Affiches et fiches | TMDB |
+| Affiches et fiches | TMDB, gardées sur l'appareil |
+| Affiches choisies (`posters.csv`, `posters/`) | dépôt privé des listes, gardées sur l'appareil |
 
 Le navigateur n'a le droit de contacter que `api.github.com`, `api.themoviedb.org` et `image.tmdb.org` (règle `Content-Security-Policy` dans `index.html`). Les modifications sont affichées tout de suite, envoyées quelques secondes plus tard (le temps d'annuler) et gardées sur l'appareil sans réseau. Chaque envoi est un commit posé sur la dernière version, jamais forcé : si le dépôt a changé entre-temps, les modifications sont rejouées dessus.
 

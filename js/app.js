@@ -4,7 +4,7 @@ import * as C from "./core.js";
 import * as N from "./net.js";
 
 const root = document.getElementById("app");
-let lib = { entries: [], episodes: [], seasons: [] }, stack = [], notice = "", busy = false;
+let lib = { entries: [], episodes: [], seasons: [], posters: new Map() }, stack = [], notice = "", busy = false;
 const prefs = N.store.read("prefs", { media: "films", sorts: {} });
 const savePrefs = () => N.store.write("prefs", prefs);
 const top = () => stack.at(-1);
@@ -36,12 +36,14 @@ const eye = new IntersectionObserver((seen) => seen.forEach((s) => { if (s.isInt
 function cover(title, path, size = "w342", large) {     // path: string, or function returning a promise; large: sharper version laid over it
   const box = h("span", { class: "cov" }, h("span", {}, title));
   const put = (p) => { if (!p) return; const img = h("img", { alt: "", decoding: "async" }); img.onload = () => box.classList.add("ok"); img.onerror = () => img.remove(); img.src = N.image(p, size); box.append(img);
-    if (large) { const big = h("img", { alt: "", src: N.image(p, large) }); big.onerror = () => big.remove(); box.append(big); } };
+    if (large && !p.startsWith("blob:")) { const big = h("img", { alt: "", src: N.image(p, large) }); big.onerror = () => big.remove(); box.append(big); } };
   if (typeof path !== "function") put(path);
   else { jobs.set(box, () => path().then(put, () => {})); eye.observe(box); }
   return box;
 }
-const coverOf = (e, size) => { const k = e.key && N.known(e.key); return cover(e.title, k ? k.p : () => N.poster(e), size); };
+/** My poster for this entry: a TMDB path, a function giving my own image, or null. */
+const chosen = (e) => { const p = e && lib.posters.get(e.media + "|" + e.title); return !p ? null : p.startsWith("tmdb:") ? p.slice(5) : () => N.ownPoster(p); };
+const coverOf = (e, size) => { const own = chosen(e); if (own) return cover(e.title, own, size); const k = e.key && N.known(e.key); return cover(e.title, k ? k.p : () => N.poster(e), size); };
 function face(p) {
   const el = h("span", { class: "fc" }, h("span", {}, p.name.split(" ").map((x) => x[0]).slice(0, 2).join("")));
   if (p.photo) { const i = h("img", { alt: "", loading: "lazy", src: N.image(p.photo, "w185") }); i.onerror = () => i.remove(); el.append(i); }
@@ -51,7 +53,7 @@ function face(p) {
 // ---------- links between my lists and TMDB
 const mine = (c) => lib.entries.find((e) => e.key === c.key) || lib.entries.find((e) => !e.key && e.media === c.media && C.squash(e.title) === C.squash(c.title));
 const tag = (e) => (e ? (e.list === "vus" ? ("Vu " + C.fmt(e.rating)).trim() : C.LISTS[e.list]) : "");
-const tile = (c) => { const e = mine(c), t = tag(e); return h("button", { type: "button", class: "it", id: "x" + c.key, "aria-label": c.title + (t ? ", " + t : ""), on: () => openCard(c) }, cover(c.title, c.poster), t && h("span", { class: "n st" }, t)); };
+const tile = (c) => { const e = mine(c), t = tag(e); return h("button", { type: "button", class: "it", id: "x" + c.key, "aria-label": c.title + (t ? ", " + t : ""), on: () => openCard(c) }, cover(c.title, chosen(e) || c.poster), t && h("span", { class: "n st" }, t)); };
 const personBtn = (p, i = "") => h("button", { type: "button", class: "pp", id: "w" + p.id + i, on: () => push({ s: "who", id: p.id, name: p.name }) }, face(p), h("b", {}, p.name), p.role && h("span", { class: "mt" }, p.role));
 
 /** Shows a waiting line, then what the promise gives (if the screen is still there). */
@@ -131,9 +133,10 @@ function titleBody(s) {
   const page = (d) => {
     const media = e?.media || d?.media, seasons = d && Object.values(d.counts).filter(Boolean).length;
     const len = d?.runtime ? `${Math.floor(d.runtime / 60)} h ${String(d.runtime % 60).padStart(2, "0")}` : seasons ? seasons + (seasons > 1 ? " saisons" : " saison") : "";
-    if (d?.poster) N.tint(d.poster).then(([a, b]) => { if (top() === s) color(a, b); });
+    const own = chosen(e), pic = typeof own === "function" ? own() : Promise.resolve(own || d?.poster);
+    pic.then((p) => p && N.tint(p)).then((x) => { if (x && top() === s) color(...x); }, () => {});
     return h("div", { class: "fi" },
-      h("div", { class: "hero" }, cover(e?.title || d?.title || s.title, d ? d.poster : key && N.known(key)?.p, "w342", "w780")),
+      h("div", { class: "hero" }, cover(e?.title || d?.title || s.title, own || (d ? d.poster : key && N.known(key)?.p), "w342", "w780")),
       h("div", { class: "tx" }, h("h1", {}, e?.title || d?.title || s.title), h("p", { class: "mt" }, [d?.year, d?.genres.slice(0, 2).join(", "), len].filter(Boolean).join(" · ") || C.ONE[media] || ""),
         h("div", { class: "st1" }, e?.rating != null && h("strong", {}, C.fmt(e.rating)), h("span", {}, e ? [C.LISTS[e.list], C.position(e)].filter(Boolean).join(", ") : "Pas dans tes listes", e?.date && h("span", { class: "mt" }, (e.list === "voir" ? "Ajouté le " : "Vu le ") + C.showDate(e.date))))),
       h("div", { class: "rs" }, actions(e, d || s), e?.comment && h("p", { class: "quote" }, e.comment), d?.overview && h("p", {}, d.overview)),

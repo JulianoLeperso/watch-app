@@ -27,3 +27,9 @@ test("changes", () => {
   assert.equal(go({ t: "move", to: "voir", ref: { ...ref, tmdb: "", title: "Nope" } }), false);
   assert.equal(C.parseDate("3/5/2026"), "2026-05-03"); assert.equal(C.parseDate("31/02/2026"), null); assert.equal(C.parseDate("2019"), "2019");
 });
+test("posters follow a rename", () => {
+  const T = C.readTables({ ...texts, posters: "Media;Title;Poster\nseries;Show;show.jpg\n" });
+  assert.equal(C.buildLibrary(T).posters.get("series|Show"), "show.jpg");
+  C.applyOp(T, { t: "edit", day: "2026-01-01", ref: { media: "series", list: "cours", title: "Show", tmdb: "7" }, fields: { Title: "New" } });
+  assert.equal(C.writeCsv("posters", T.posters), "Media;Title;Poster\nseries;New;show.jpg\n");
+});

@@ -7,7 +7,18 @@ const write = (k, v) => { try { localStorage.setItem("wl." + k, JSON.stringify(v
 export const store = { read, write };
 
 export const keys = () => read("keys", null);
-export function forget() { for (const k of Object.keys(localStorage)) if (k.startsWith("wl.")) localStorage.removeItem(k); }
+
+// Bigger things (title pages, my own posters) live in IndexedDB, on this device only.
+let base;
+const db = () => (base ??= new Promise((ok, no) => {
+  const r = indexedDB.open("wl", 1); r.onupgradeneeded = () => r.result.createObjectStore("kv"); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error);
+}));
+const dbDo = (mode, job) => db().then((d) => new Promise((ok, no) => { const r = job(d.transaction("kv", mode).objectStore("kv")); r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error); }));
+const dbGet = (k) => dbDo("readonly", (s) => s.get(k)).catch(() => undefined);
+const dbSet = (k, v) => dbDo("readwrite", (s) => s.put(v, k)).catch(() => {});     // full or blocked: only slower
+
+export function forget() {
+  dbDo("readwrite", (s) => s.clear()).catch(() => {}); for (const k of Object.keys(localStorage)) if (k.startsWith("wl.")) localStorage.removeItem(k); }
 
 export class NetError extends Error { constructor(kind, message) { super(message); this.kind = kind; } }
 
@@ -23,7 +34,7 @@ async function github(path, { repo, github: token }, { raw, method = "GET", body
   if (r.status === 404) throw new NetError("auth", "Dépôt introuvable avec cette clé. Vérifie son nom et le dépôt choisi pour la clé.");
   if ((r.status === 409 || r.status === 422) && method === "PATCH") throw new NetError("moved", "La liste a changé entre-temps.");
   if (!r.ok) throw new NetError("server", "GitHub ne répond pas correctement (" + r.status + ").");
-  return raw ? r.text() : r.json();
+  return raw === "blob" ? r.blob() : raw ? r.text() : r.json();
 }
 
 /** Refuses anything wider than a one-repository key on a private repository. */
@@ -45,7 +56,9 @@ async function pull(k) {
     const f = list.find((x) => x.path === n + ".csv"); if (!f) return;
     now[n] = old[n]?.sha === f.sha ? old[n] : { sha: f.sha, text: await github("/git/blobs/" + f.sha, k, { raw: true }) };
   }));
-  const changed = FILES.some((n) => old[n]?.sha !== now[n]?.sha);
+  const dir = list.find((x) => x.path === "posters" && x.type === "tree"), had = read("pics", {});
+  if (dir?.sha !== had.sha) write("pics", dir ? { sha: dir.sha, files: Object.fromEntries((await github("/git/trees/" + dir.sha, k)).tree.map((f) => [f.path, f.sha])) } : {});
+  const changed = dir?.sha !== had.sha || FILES.some((n) => old[n]?.sha !== now[n]?.sha);
   write("files", now); write("synced", Date.now());
   return { head: head.sha, tree: head.commit.tree.sha, files: now, changed };
 }
@@ -107,7 +120,7 @@ export async function tmdb(path, params = {}, key = keys()?.tmdb) {
   });
 }
 
-export const image = (path, size) => "https://image.tmdb.org/t/p/" + size + path;
+export const image = (path, size) => path.startsWith("blob:") ? path : "https://image.tmdb.org/t/p/" + size + path;
 const small = read("posters", {}), found = read("found", {}); let timer;
 const later = () => { clearTimeout(timer); timer = setTimeout(() => { write("posters", small); write("found", found); }, 800); };
 const remember = (key, d) => { small[key] = { p: d.poster_path || "", y: (d.release_date || d.first_air_date || "").slice(0, 4) }; later(); };
@@ -131,11 +144,28 @@ export async function resolve(e) {
   return (e.key = found[id] || null);
 }
 
-const full = new Map();
+const memo = new Map();
+const once = (id, job) => { if (!memo.has(id)) { const p = job(); p.then((v) => (p.value = v), () => memo.delete(id)); memo.set(id, p); } return memo.get(id); };
+
+/** An image of the posters/ folder of my lists: downloaded once, then kept here. */
+export const ownPoster = (name) => once("o" + name, async () => {
+  const sha = read("pics", {}).files?.[name]; if (!sha) { setTimeout(() => memo.delete("o" + name)); return ""; }
+  let blob = await dbGet("i" + sha);
+  if (!blob) { blob = await slot(() => github("/git/blobs/" + sha, keys(), { raw: "blob" })); dbSet("i" + sha, blob); }
+  return URL.createObjectURL(new Blob([blob], { type: "image/jpeg" }));
+});
+
+// Title pages are kept for good; only what can still change is asked again after a week.
+const WEEK = 7 * 864e5, full = new Map();
+async function keep(key, load) {
+  const old = await dbGet("d" + key);
+  if (old && !(old.v.live && Date.now() - old.at > WEEK)) return old.v;
+  try { const v = await load(); dbSet("d" + key, { v, at: Date.now() }); return v; } catch (e) { if (old) return old.v; throw e; }
+}
 export function details(key) {
   if (!full.has(key)) {
     const film = key[0] === "m";
-    const job = tmdb((film ? "/movie/" : "/tv/") + key.slice(1), { append_to_response: film ? "credits" : "aggregate_credits" }).then((d) => { remember(key, d); return normal(d, film, key); });
+    const job = keep(key, () => tmdb((film ? "/movie/" : "/tv/") + key.slice(1), { append_to_response: film ? "credits" : "aggregate_credits" }).then((d) => { remember(key, d); return normal(d, film, key); }));
     job.then((v) => (job.value = v), () => full.delete(key)); full.set(key, job);
   }
   return full.get(key);
@@ -143,7 +173,7 @@ export function details(key) {
 export async function poster(e) {
   const key = await resolve(e);
   if (!key) return "";
-  if (!small[key]) await details(key);
+  if (!small[key]) { const d = await details(key); small[key] ??= { p: d.poster || "", y: d.year }; later(); }
   return small[key].p;
 }
 export const kindOf = (r, film) => (film ? "films" : (r.genre_ids || r.genres?.map((g) => g.id) || []).includes(16) && r.original_language === "ja" ? "anime" : "series");
@@ -151,7 +181,7 @@ function normal(d, film, key) {
   const cr = (film ? d.credits : d.aggregate_credits) || {};
   const who = (p, role) => ({ id: p.id, name: p.name, photo: p.profile_path, role });
   return {
-    key, title: film ? d.title : d.name, media: kindOf(d, film), poster: d.poster_path, overview: d.overview, runtime: film ? d.runtime : null,
+    key, title: film ? d.title : d.name, media: kindOf(d, film), live: film ? d.status !== "Released" : !/^(Ended|Canceled)$/.test(d.status), poster: d.poster_path, overview: d.overview, runtime: film ? d.runtime : null,
     year: (d.release_date || d.first_air_date || "").slice(0, 4), genres: (d.genres || []).map((g) => g.name),
     counts: Object.fromEntries((d.seasons || []).filter((s) => s.season_number > 0).map((s) => [s.season_number, s.episode_count])),
     people: [...(film ? (cr.crew || []).filter((p) => p.job === "Director") : d.created_by || []).map((p) => who(p, film ? "Réalisation" : "Création")),
@@ -162,8 +192,6 @@ const card = (r) => {
   const film = r.media_type === "movie", key = (film ? "m" : "t") + r.id;
   return { key, title: film ? r.title : r.name, media: kindOf(r, film), poster: r.poster_path, year: (r.release_date || r.first_air_date || "").slice(0, 4), votes: r.vote_count || 0 };
 };
-const memo = new Map();
-const once = (id, job) => { if (!memo.has(id)) { const p = job(); p.then((v) => (p.value = v), () => memo.delete(id)); memo.set(id, p); } return memo.get(id); };
 export const trending = () => once("trend", async () => (await tmdb("/trending/all/week")).results.filter((r) => r.media_type !== "person" && r.poster_path).map(card));
 export const search = (q) => once("q" + q, async () => {
   const all = (await tmdb("/search/multi", { query: q })).results || [];
